@@ -4,7 +4,7 @@ Implements Application Service pattern following DDD and Clean Architecture prin
 """
 
 import logging
-from dataclasses import dataclass
+from application.workflow_commands import CreateWorkflowCommand, UpdateWorkflowCommand, WorkflowQuery
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
@@ -22,7 +22,8 @@ from domain.ports import (
     ValidationPort,
     WorkflowPort,
 )
-from domain.specifications import ValidationResult, WorkflowValidator
+from domain.specifications import ValidationResult
+from application.validators import WorkflowValidationService
 from domain.value_objects import (
     ServiceLevelObjective,
     WorkflowId,
@@ -37,44 +38,14 @@ from infrastructure.resilience.circuit_breaker import (
     circuit_breaker,
     retryable_circuit_breaker,
 )
+from application.cross_cutting_services import NotificationService, MetricsService, SLOService
+from dependency_injector.wiring import inject, Provide
+from container import Container
 
 logger = logging.getLogger(__name__)
 
 
-@dataclass
-class CreateWorkflowCommand:
-    """Command for creating a new workflow"""
 
-    name: str
-    description: str
-    severity: str
-    components: List[Dict[str, Any]]
-    connections: List[Dict[str, Any]]
-    user_id: str = "system"
-
-
-@dataclass
-class UpdateWorkflowCommand:
-    """Command for updating an existing workflow"""
-
-    workflow_id: str
-    name: Optional[str] = None
-    description: Optional[str] = None
-    status: Optional[WorkflowStatus] = None
-    components: Optional[List[Dict[str, Any]]] = None
-    connections: Optional[List[Dict[str, Any]]] = None
-    user_id: str = "system"
-
-
-@dataclass
-class WorkflowQuery:
-    """Query object for workflow retrieval"""
-
-    workflow_id: Optional[str] = None
-    status: Optional[WorkflowStatus] = None
-    severity: Optional[str] = None
-    limit: int = 100
-    offset: int = 0
 
 
 class WorkflowApplicationService:
@@ -83,6 +54,7 @@ class WorkflowApplicationService:
     Implements Command-Query separation and comprehensive error handling.
     """
 
+    @inject
     def __init__(
         self,
         workflow_port: WorkflowPort,
@@ -93,8 +65,8 @@ class WorkflowApplicationService:
         workflow_executor: Optional[WorkflowExecutor] = None,
         limits: WorkflowLimits = WorkflowLimits(),
         slo: ServiceLevelObjective = ServiceLevelObjective(),
+        event_bus = Provide[Container.event_bus],
     ):
-
         self.workflow_port = workflow_port
         self.event_port = event_port
         self.metrics_port = metrics_port
@@ -103,7 +75,11 @@ class WorkflowApplicationService:
         self.workflow_executor = workflow_executor
         self.limits = limits
         self.slo = slo
-        self.validator = WorkflowValidator(limits)
+        self.validation_service = WorkflowValidationService(limits)
+        self.notification_service = NotificationService()
+        self.metrics_service = MetricsService()
+        self.slo_service = SLOService(slo)
+        self.event_bus = event_bus
 
     @circuit_breaker(
         CircuitBreakerConfig(failure_threshold=5, recovery_timeout=30.0),
@@ -129,12 +105,9 @@ class WorkflowApplicationService:
                 connections=command.connections,
             )
 
-            # Validate using specifications
-            validation_result = self.validator.validate(workflow)
-            if not validation_result.is_valid:
-                raise WorkflowValidationError(
-                    workflow.name, violations=validation_result.violations
-                )
+
+            # Validate using dedicated validation service
+            self.validation_service.validate(workflow)
 
             # Additional validation via port
             additional_errors = await self.validation_port.validate_workflow(workflow)
@@ -146,24 +119,19 @@ class WorkflowApplicationService:
             # Persist workflow
             workflow_id = await self.workflow_port.save(workflow)
 
+            # Publish event to event bus
+            if self.event_bus:
+                self.event_bus.publish("workflow.created", {"workflow_id": str(workflow_id)})
+
             # Send notifications
-            await self.notification_port.send_workflow_created(workflow)
+            await self.notification_service.send_workflow_created(self.notification_port, workflow)
 
             # Record business metrics
-            await self.metrics_port.record_business_metric(
-                workflow_id=workflow_id,
-                metric_type="workflow_created",
-                value=1,
-                context={
-                    "severity": command.severity,
-                    "component_count": len(command.components),
-                    "user_id": command.user_id,
-                },
-            )
+            await self.metrics_service.record_workflow_created(self.metrics_port, workflow_id, command)
 
             # Check SLO compliance
             duration_ms = (datetime.utcnow() - start_time).total_seconds() * 1000
-            await self._check_slo_compliance("create_workflow", duration_ms, True)
+            await self.slo_service.check_slo_compliance("create_workflow", duration_ms, True)
 
             logger.info(
                 f"Successfully created workflow {workflow_id}", extra=operation_context

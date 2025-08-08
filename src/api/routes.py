@@ -3,6 +3,8 @@ from datetime import datetime
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from dependency_injector.wiring import inject, Provide
+from container import Container
 
 from api.dependencies import get_workflow_repository
 from api.schemas import (
@@ -52,6 +54,7 @@ class WorkflowExecutionService:
         return await self.executor.execute(workflow_data)
 
 
+
 router = APIRouter()
 
 
@@ -66,33 +69,31 @@ async def test_endpoint():
 
 
 @router.get("/workflows", response_model=List[Workflow])
+@inject
 async def list_workflows(
     status: Optional[str] = Query(None, description="Filter by status"),
     skip: int = Query(0, ge=0),
     limit: int = Query(100, ge=1, le=100),
-    repository: WorkflowRepository = Depends(get_workflow_repository),
+    workflow_app_service = Depends(Provide[Container.workflow_app_service]),
 ):
-    """List all workflows with optional filtering"""
-    status_enum = None
-    if status:
-        try:
-            status_enum = WorkflowStatus(status)
-        except ValueError:
-            raise HTTPException(status_code=400, detail=f"Invalid status: {status}")
-
-    workflows = await repository.list_workflows(status=status_enum)
-    return workflows[skip : skip + limit]
+    """List all workflows with optional filtering using DI application service"""
+    # Adapt input to query object as needed
+    # For now, just call the service method (update as needed for your query object)
+    workflows = await workflow_app_service.list_workflows(status=status, skip=skip, limit=limit)
+    return workflows
 
 
 @router.post("/workflows", response_model=Workflow)
+@inject
 async def create_workflow(
     workflow_data: WorkflowCreate,
-    repository: WorkflowRepository = Depends(get_workflow_repository),
+    workflow_app_service = Depends(Provide[Container.workflow_app_service]),
 ):
-    """Create a new workflow (delegated to WorkflowService)"""
-    service = WorkflowService(repository)
+    """Create a new workflow using DI application service"""
     try:
-        return await service.create_workflow(workflow_data)
+        # Adapt input to command object as needed
+        command = workflow_data  # Replace with actual command if needed
+        return await workflow_app_service.create_workflow(command)
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Failed to create workflow: {str(e)}"
@@ -100,62 +101,66 @@ async def create_workflow(
 
 
 @router.get("/workflows/{workflow_id}", response_model=Workflow)
+@inject
 async def get_workflow(
-    workflow_id: str, repository: WorkflowRepository = Depends(get_workflow_repository)
+    workflow_id: str,
+    workflow_app_service = Depends(Provide[Container.workflow_app_service]),
 ):
-    """Get a specific workflow by ID"""
-    workflow = await repository.get_workflow_by_id(workflow_id)
+    """Get a specific workflow by ID using DI application service"""
+    workflow = await workflow_app_service.get_workflow(workflow_id)
     if not workflow:
         raise HTTPException(status_code=404, detail="Workflow not found")
     return workflow
 
 
 @router.put("/workflows/{workflow_id}", response_model=Workflow)
+@inject
 async def update_workflow(
     workflow_id: str,
     workflow_data: WorkflowCreate,
-    repository: WorkflowRepository = Depends(get_workflow_repository),
+    workflow_app_service = Depends(Provide[Container.workflow_app_service]),
 ):
-    """Update an existing workflow"""
-    update_data = workflow_data.dict(exclude_unset=True)
-    workflow = await repository.update_workflow(workflow_id, update_data)
+    """Update an existing workflow using DI application service"""
+    # Adapt input to command object as needed
+    command = workflow_data  # Replace with actual command if needed
+    workflow = await workflow_app_service.update_workflow(workflow_id, command)
     if not workflow:
         raise HTTPException(status_code=404, detail="Workflow not found")
     return workflow
 
 
 @router.delete("/workflows/{workflow_id}")
+@inject
 async def delete_workflow(
-    workflow_id: str, repository: WorkflowRepository = Depends(get_workflow_repository)
+    workflow_id: str,
+    workflow_app_service = Depends(Provide[Container.workflow_app_service]),
 ):
-    """Delete a workflow (soft delete - archives it)"""
-    success = await repository.delete_workflow(workflow_id)
+    """Delete a workflow (soft delete - archives it) using DI application service"""
+    success = await workflow_app_service.delete_workflow(workflow_id)
     if not success:
         raise HTTPException(status_code=404, detail="Workflow not found")
     return {"message": "Workflow archived successfully"}
 
 
 @router.post("/workflows/{workflow_id}/components", response_model=Workflow)
+@inject
 async def add_component(
     workflow_id: str,
     component: Component,
-    repository: WorkflowRepository = Depends(get_workflow_repository),
+    workflow_app_service = Depends(Provide[Container.workflow_app_service]),
 ):
-    """Add a component to a workflow (delegated to WorkflowService)"""
-    service = WorkflowService(repository)
-    return await service.add_component(workflow_id, component)
+    """Add a component to a workflow using DI application service"""
+    return await workflow_app_service.add_component(workflow_id, component)
 
 
 @router.post("/workflows/{workflow_id}/execute")
+@inject
 async def execute_workflow(
     workflow_id: str,
-    request: Request,
-    repository: WorkflowRepository = Depends(get_workflow_repository),
+    workflow_app_service = Depends(Provide[Container.workflow_app_service]),
 ):
-    """Execute a workflow (delegated to WorkflowExecutionService)"""
-    executor = request.app.state.workflow_executor
-    service = WorkflowExecutionService(repository, executor)
-    execution_id = await service.execute_workflow(workflow_id)
+    """Execute a workflow using DI application service"""
+    execution_id = await workflow_app_service.execute_workflow(workflow_id)
     return {
         "execution_id": execution_id,
         "status": "started",
@@ -165,7 +170,7 @@ async def execute_workflow(
 
 @router.get("/components/types")
 async def get_component_types():
-    """Get available component types and their configurations"""
+    """Get available component types and their configurations (static, no DI needed)"""
     return {
         "types": [
             {
@@ -216,7 +221,7 @@ async def get_component_types():
 
 @router.get("/executions/{execution_id}")
 async def get_execution_status(execution_id: str, request: Request):
-    """Get execution status and events"""
+    """Get execution status and events (event_store from app state)"""
     event_store = request.app.state.event_store
 
     # Validate UUID format

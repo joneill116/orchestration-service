@@ -1,3 +1,5 @@
+# Event bus reusable library
+git+https://github.com/joneill116/event-bus.git@dev
 fastapi==0.109.0
 uvicorn[standard]==0.27.0
 sqlalchemy==2.0.25
